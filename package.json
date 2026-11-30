@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node test-selfcheck.js && node tools/auth-isolation-test.js && node tools/frontend-auth-test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.38.0",

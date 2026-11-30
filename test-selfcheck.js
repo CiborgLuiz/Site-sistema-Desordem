@@ -44,6 +44,10 @@ const FUNCS = [
   "detectBonusModifier",
   "normalizeText",
   "calcOverweightPenalty",
+  "normalizeNote",
+  "notesTotalLength",
+  "canGrowNotes",
+  "sheetInitials",
 ];
 
 const sandbox = {};
@@ -65,6 +69,33 @@ eval(`var RESOURCES = ${JSON.stringify(extractConst("RESOURCES"))}`);
 eval(`var SKILLS = ${JSON.stringify(extractConst("SKILLS"))}`);
 
 const assert = require("assert");
+
+// Dependências e limites usados pelas funções puras de anotação.
+var uid = (() => { let seq = 0; return () => `nota-${++seq}`; })();
+var NOTE_TITLE_LIMIT = 200;
+var NOTE_TEXT_LIMIT = 20000;
+var NOTE_TOTAL_LIMIT = 250000;
+
+// normalizeNote: formato canônico, aliases e preservação de campos extras.
+assert.strictEqual(normalizeNote("texto simples").texto, "texto simples");
+const aliasedNote = normalizeNote({ id: "n1", title: "Título", text: "Corpo", extra: true });
+assert.strictEqual(aliasedNote.id, "n1");
+assert.strictEqual(aliasedNote.titulo, "Título");
+assert.strictEqual(aliasedNote.texto, "Corpo");
+assert.strictEqual(aliasedNote.extra, true);
+assert.strictEqual(normalizeNote({ conteudo: "Importado" }).texto, "Importado");
+assert.strictEqual(normalizeNote({ body: "Importado 2" }).texto, "Importado 2");
+assert.ok(normalizeNote({}).id, "nota sem id ganhou identificador");
+assert.strictEqual(normalizeNote({ titulo: "x".repeat(500) }).titulo.length, 500, "leitura truncou conteúdo antigo");
+
+// Limite total: conta título + texto e bloqueia crescimento acima do teto.
+assert.strictEqual(notesTotalLength({ notes: [{ titulo: "abc", texto: "de" }] }), 5);
+assert.strictEqual(canGrowNotes({ notes: [] }, NOTE_TOTAL_LIMIT), true);
+assert.strictEqual(canGrowNotes({ notes: [{ titulo: "", texto: "x".repeat(NOTE_TOTAL_LIMIT) }] }, 1), false);
+
+// Iniciais do retrato placeholder.
+assert.strictEqual(sheetInitials("Ana Maria"), "AM");
+assert.strictEqual(sheetInitials("  "), "?");
 
 // parseNumber: negativos e decimais
 assert.strictEqual(parseNumber("-3"), -3);

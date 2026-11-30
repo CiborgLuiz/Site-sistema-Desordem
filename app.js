@@ -1,11 +1,22 @@
 "use strict";
 
 const STORAGE_KEY = "desordem.fichas.v1";
+const HIDDEN_STORAGE_KEY = "desordem.fichas.ocultas.v1";
 const API_BASE = "/api";
 const SAVE_DELAY = 350;
 const MAX_LEVEL = 50;
 const MAX_SUBCLASS_LEVEL = 25;
 const INITIAL_ATTRIBUTE_POINTS = 70;
+const ATTRIBUTE_POINTS_EVERY_LEVELS = 5;
+const ATTRIBUTE_POINTS_PER_STEP = 2;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+const NOTE_TITLE_LIMIT = 200;
+const NOTE_TEXT_LIMIT = 20000;
+const NOTE_TOTAL_LIMIT = 250000;
+const HIDDEN_RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const WIKI_SEARCH_INDEX_PATH = "wiki-search-index.json";
+const WIKI_SEARCH_DEBOUNCE = 180;
 
 const ATTRIBUTES = [
   { key: "strength", short: "FOR", label: "Força" },
@@ -305,6 +316,7 @@ const EDITOR_TABS = [
   { key: "poderes", label: "Poderes" },
   { key: "modificadores", label: "Modificadores" },
   { key: "estatisticas", label: "Estatística" },
+  { key: "anotacoes", label: "Anotações" },
 ];
 
 const LIBRARY_TABS = [
@@ -382,11 +394,28 @@ const wiki = {
   html: "",
 };
 
+let wikiSearchIndex = [];
+let wikiSearchIndexStatus = "idle";
+let wikiSearchTimer = 0;
+let wikiPendingHash = "";
 let state = getInitialState();
 let saveTimer = 0;
 let serverOnline = false;
 let lastSyncError = "";
 let sharedSyncTimer = 0;
+let authSessionHandling = false;
+let pendingSaveIds = new Set();
+let imageDraft = null;
+let imageBusySheetId = "";
+let imageMessage = { text: "", kind: "" };
+
+function resetPortraitState() {
+  // A prévia é um data URL local. Trocar de conta ou excluir a ficha não pode
+  // deixar a imagem escolhida acessível para outra sessão do mesmo navegador.
+  imageDraft = null;
+  imageBusySheetId = "";
+  imageMessage = { text: "", kind: "" };
+}
 
 initializeApp();
 
@@ -397,11 +426,436 @@ window.addEventListener("resize", () => {
 async function initializeApp() {
   renderApp();
   loadLibrary();
+  loadWikiSearchIndex();
+  // A sessão precisa ser resolvida antes de buscar fichas: o backend filtra
+  // /sheets pelo cookie, e o frontend precisa do mesmo usuário para separar
+  // rascunhos locais de fichas privadas de outras contas.
+  await loadAuthState();
+  const auth = captureAuthState();
   const persisted = await loadState();
-  state = { ...getInitialState(), ...persisted };
+  state = { ...getInitialState(), ...persisted, ...auth };
+  reconcileSheetsWithSession();
+  persistLocalOnly();
   renderApp();
   if (sharedSyncTimer) window.clearInterval(sharedSyncTimer);
   sharedSyncTimer = window.setInterval(() => refreshSharedStateSilently(), 10000);
+}
+
+function captureAuthState() {
+  return {
+    authUser: state.authUser,
+    authAvailable: state.authAvailable,
+    authStatus: state.authStatus,
+    authError: state.authError,
+    authNotice: state.authNotice,
+    authRecoveryCode: state.authRecoveryCode,
+    authSubmitting: false,
+  };
+}
+
+async function loadWikiSearchIndex() {
+  wikiSearchIndexStatus = "loading";
+  refreshWikiSearchResultsOnly();
+  try {
+    if (typeof window.DesordemSearch?.searchWiki !== "function") {
+      throw new Error("wiki-search.js não foi carregado antes de app.js.");
+    }
+    const response = await fetch(WIKI_SEARCH_INDEX_PATH, { cache: "no-cache" });
+    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+    const payload = await response.json();
+    if (!payload || !Array.isArray(payload.documents)) {
+      throw new Error("Índice de busca da wiki inválido.");
+    }
+    wikiSearchIndex = payload.documents;
+    wikiSearchIndexStatus = "ready";
+  } catch (error) {
+    console.warn("Busca da wiki indisponível.", error);
+    wikiSearchIndex = [];
+    wikiSearchIndexStatus = "error";
+  }
+  refreshWikiSearchResultsOnly();
+}
+
+async function loadAuthState() {
+  state.authStatus = "loading";
+  state.authError = "";
+  try {
+    const response = await apiRequest("/auth/me", { skipAuthHandling: true });
+    const payload = await response.json();
+    state.authUser = payload?.user || null;
+    state.authAvailable = Boolean(payload?.authAvailable);
+    state.authStatus = "ready";
+  } catch (error) {
+    // A aplicação continua utilizável com fichas locais quando a API falha.
+    console.warn("Estado de autenticação indisponível.", error);
+    state.authUser = null;
+    state.authAvailable = false;
+    state.authStatus = "error";
+  }
+}
+
+function setAuthMessage(text, kind = "") {
+  state.authError = kind === "error" ? String(text || "") : "";
+  state.authNotice = kind === "notice" ? String(text || "") : "";
+  const node = document.querySelector("[data-auth-message]");
+  if (!node) return;
+  node.textContent = text || "";
+  node.className = `auth-message ${kind || ""}`.trim();
+}
+
+function readAuthFields() {
+  const read = (key, trim = true) => {
+    const value = document.querySelector(`[data-auth-field="${key}"]`)?.value ?? "";
+    return trim ? String(value).trim() : String(value);
+  };
+  return {
+    handle: read("handle"),
+    email: read("email"),
+    password: read("password", false),
+    confirmPassword: read("confirmPassword", false),
+    identifier: read("identifier"),
+    code: read("code"),
+    newPassword: read("newPassword", false),
+  };
+}
+
+function validateAuthForm(tab, values) {
+  if (tab === "register") {
+    if (!/^[a-z0-9][a-z0-9_.-]{2,31}$/i.test(values.handle)) return "Use um usuário de 3 a 32 letras, números, pontos, hífens ou underscore.";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(values.email) || values.email.length > 254) return "Informe um e-mail válido.";
+    if (values.password.length < 8 || values.password.length > 128) return "A senha deve ter entre 8 e 128 caracteres.";
+    if (values.password !== values.confirmPassword) return "As senhas não coincidem.";
+    return "";
+  }
+  if (tab === "login") {
+    if (!values.identifier) return "Informe seu usuário ou e-mail.";
+    if (!values.password) return "Informe sua senha.";
+    return "";
+  }
+  if (tab === "recover") {
+    if (!values.code) return "Informe o código de recuperação.";
+    if (values.newPassword.length < 8 || values.newPassword.length > 128) return "A nova senha deve ter entre 8 e 128 caracteres.";
+    if (values.newPassword !== values.confirmPassword) return "As senhas não coincidem.";
+    return "";
+  }
+  return "Opção de conta inválida.";
+}
+
+async function submitAuthForm() {
+  if (state.authSubmitting) return;
+  const tab = state.authTab;
+  const values = readAuthFields();
+  const validationError = validateAuthForm(tab, values);
+  if (validationError) {
+    setAuthMessage(validationError, "error");
+    return;
+  }
+
+  // A troca de conta não pode descartar uma anotação que ainda estava no
+  // debounce nem salvá-la depois com a sessão errada.
+  await persistNow();
+  if (pendingSaveIds.size) {
+    const proceed = typeof window.confirm === "function"
+      && window.confirm("Há alterações que ainda não chegaram ao servidor. Trocar de conta agora pode descartá-las. Continuar?");
+    if (!proceed) {
+      setAuthMessage("Há alterações que ainda não chegaram ao servidor. Conecte-se e tente novamente.", "error");
+      return;
+    }
+    pendingSaveIds.clear();
+  }
+
+  state.authSubmitting = true;
+  const submitLabels = { register: "Criando conta...", login: "Entrando...", recover: "Redefinindo..." };
+  const finalLabels = { register: "Criar conta", login: "Entrar", recover: "Redefinir senha" };
+  const button = document.querySelector('[data-action="auth-submit"]');
+  if (button) { button.disabled = true; button.textContent = submitLabels[tab] || "Enviando..."; }
+  setSaveStatus("Enviando...");
+
+  try {
+    if (tab === "register") {
+      const response = await apiRequest("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handle: values.handle, email: values.email, password: values.password }),
+        skipAuthHandling: true,
+      });
+      const payload = await response.json();
+      await applyAuthSuccess(payload.user, "Conta criada. Guarde o código de recuperação exibido abaixo.", payload.recoveryCode || "");
+      return;
+    }
+
+    if (tab === "login") {
+      const response = await apiRequest("/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier: values.identifier, password: values.password }),
+        skipAuthHandling: true,
+      });
+      const payload = await response.json();
+      await applyAuthSuccess(payload.user, `Bem-vindo(a), ${payload.user?.handle || "jogador"}.`, "");
+      return;
+    }
+
+    const response = await apiRequest("/auth/recover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: values.code, newPassword: values.newPassword }),
+      skipAuthHandling: true,
+    });
+    await response.json();
+    state.authUser = null;
+    state.authAvailable = true;
+    state.authStatus = "ready";
+    state.authTab = "login";
+    state.authNotice = "Senha alterada. Entre novamente com a nova senha.";
+    state.authError = "";
+    state.authRecoveryCode = "";
+    state.authSubmitting = false;
+    await reloadSheetsAfterAuthChange();
+  } catch (error) {
+    state.authSubmitting = false;
+    if (button) { button.disabled = false; button.textContent = finalLabels[tab] || "Enviar"; }
+    setSaveStatus("");
+    setAuthMessage(error.message || "Não foi possível concluir a operação.", "error");
+  }
+}
+
+async function applyAuthSuccess(user, notice, recoveryCode = "") {
+  resetPortraitState();
+  state.authUser = user || null;
+  state.authAvailable = true;
+  state.authStatus = "ready";
+  state.authError = "";
+  state.authNotice = notice || "";
+  state.authRecoveryCode = recoveryCode || "";
+  state.authSubmitting = false;
+  state.view = "home";
+  state.activeTab = "ficha";
+  reconcileSheetsWithSession();
+  persistLocalOnly();
+  await reloadSheetsAfterAuthChange();
+}
+
+async function logoutAccount() {
+  if (state.authSubmitting) return;
+  state.authSubmitting = true;
+  setSaveStatus("Encerrando sessão...");
+  await persistNow();
+  if (pendingSaveIds.size) {
+    const proceed = typeof window.confirm === "function"
+      && window.confirm("Há alterações que ainda não chegaram ao servidor. Sair agora pode descartá-las. Continuar?");
+    if (!proceed) {
+      state.authSubmitting = false;
+      setSaveStatus("Alterações pendentes");
+      setAuthMessage("Há alterações que ainda não chegaram ao servidor. Conecte-se antes de sair.", "error");
+      renderApp();
+      return;
+    }
+    pendingSaveIds.clear();
+  }
+  try {
+    await apiRequest("/auth/logout", { method: "POST", skipAuthHandling: true });
+  } catch (error) {
+    state.authSubmitting = false;
+    renderApp();
+    setAuthMessage(error.message || "Não foi possível encerrar a sessão.", "error");
+    return;
+  }
+  resetPortraitState();
+  state.authUser = null;
+  state.authAvailable = true;
+  state.authStatus = "ready";
+  state.authNotice = "Sessão encerrada.";
+  state.authError = "";
+  state.authRecoveryCode = "";
+  state.authSubmitting = false;
+  state.view = "home";
+  reconcileSheetsWithSession();
+  persistLocalOnly();
+  await reloadSheetsAfterAuthChange();
+}
+
+async function generateRecoveryCode() {
+  if (!state.authUser || state.authSubmitting) return;
+  state.authSubmitting = true;
+  state.authError = "";
+  state.authNotice = "";
+  renderApp();
+  try {
+    const response = await apiRequest("/auth/recovery-code", {
+      method: "POST",
+      skipAuthHandling: true,
+    });
+    const payload = await response.json();
+    state.authRecoveryCode = payload.recoveryCode || "";
+    state.authNotice = "Novo código gerado. Ele aparece apenas nesta sessão.";
+  } catch (error) {
+    state.authError = error.message || "Não foi possível gerar o código.";
+  } finally {
+    state.authSubmitting = false;
+    renderApp();
+  }
+}
+
+async function handleSessionExpired() {
+  if (authSessionHandling) return;
+  authSessionHandling = true;
+  try {
+    resetPortraitState();
+    state.authUser = null;
+    state.authStatus = "ready";
+    state.authError = "";
+    state.authNotice = "Sessão expirada. Entre novamente para acessar suas fichas privadas.";
+    state.authRecoveryCode = "";
+    reconcileSheetsWithSession();
+    persistLocalOnly();
+    await reloadSheetsAfterAuthChange();
+  } finally {
+    authSessionHandling = false;
+  }
+}
+
+async function reloadSheetsAfterAuthChange() {
+  setSaveStatus("Atualizando fichas...");
+  try {
+    const [serverSheets, deletedIds] = await Promise.all([loadServerSheets(), loadDeletedSheets(state.deletedSheets)]);
+    const split = splitSheetsForSession([...state.sheets, ...state.hiddenSheets]);
+    const merged = mergeSheetLists(split.visible, serverSheets, deletedIds);
+    state.sheets = merged;
+    state.hiddenSheets = split.hidden;
+    const uploadResult = await uploadLocalSheetsNewerThanServer(split.visible, serverSheets);
+    lastSyncError = uploadResult.failed.length ? `${uploadResult.failed.length} ficha(s) pendente(s) de envio` : "";
+    serverOnline = true;
+  } catch (error) {
+    console.warn("Não foi possível atualizar fichas após alterar a conta.", error);
+    serverOnline = false;
+    lastSyncError = "";
+    setSaveStatus("Fichas locais preservadas");
+  }
+  reconcileSheetsWithSession();
+  persistLocalOnly();
+  renderApp();
+  if (!lastSyncError) setSaveStatus(state.authNotice ? "Atualizado" : "Auto salvo");
+}
+
+async function openSheetById(id) {
+  // Antes de trocar de ficha, grava o que ainda estava no debounce da ficha
+  // anterior. Sem isso, o timer poderia salvar dados na ficha recém-aberta.
+  try {
+    await persistNow();
+  } catch (error) {
+    console.warn("Não foi possível concluir o salvamento pendente antes de trocar de ficha.", error);
+  }
+  reconcileSheetsWithSession();
+  let candidate = state.sheets.find((sheet) => sheet.id === id);
+  if (!candidate || !isSheetVisibleToSession(candidate)) {
+    hideUnavailableSheet(id, "Ficha indisponível para esta conta.");
+    return;
+  }
+  if (!candidate.localOnly && serverOnline) {
+    try {
+      const response = await apiRequest(`/sheets/${encodeURIComponent(id)}`);
+      const authoritative = normalizeSheet(await response.json());
+      if (!isSheetVisibleToSession(authoritative)) {
+        hideUnavailableSheet(id, "Ficha indisponível para esta conta.");
+        return;
+      }
+      state.sheets = state.sheets.map((sheet) => (sheet.id === id ? authoritative : sheet));
+      state.hiddenSheets = state.hiddenSheets.filter((sheet) => sheet.id !== id);
+      candidate = authoritative;
+    } catch (error) {
+      if ([401, 403, 404].includes(error.status)) {
+        hideUnavailableSheet(id, "Ficha indisponível para esta conta.");
+        return;
+      }
+      console.warn("Não foi possível confirmar o acesso à ficha no banco.", error);
+    }
+  }
+  state.activeId = id;
+  state.view = "editor";
+  state.activeTab = "ficha";
+  persistLocalOnly();
+  renderApp();
+}
+
+function hideUnavailableSheet(id, message) {
+  const stale = [...state.sheets, ...state.hiddenSheets].find((sheet) => sheet.id === id);
+  state.sheets = state.sheets.filter((sheet) => sheet.id !== id);
+  if (stale) state.hiddenSheets = [...state.hiddenSheets.filter((sheet) => sheet.id !== id), stale];
+  if (stale && !stale.localOnly && !state.deletedSheets.includes(id)) state.deletedSheets.push(id);
+  if (state.activeId === id) state.activeId = state.sheets[0]?.id || null;
+  if (!state.activeId && state.view === "editor") state.view = "home";
+  persistLocalOnly();
+  renderApp();
+  setSaveStatus(message);
+}
+
+function clearHiddenCache() {
+  const remoteRecords = (state.hiddenSheets || []).filter((sheet) => !sheet.localOnly);
+  if (!remoteRecords.length) {
+    setSaveStatus("Nenhum metadado oculto para limpar.");
+    return;
+  }
+  const confirmed = typeof window.confirm !== "function"
+    || window.confirm(`Remover do navegador ${remoteRecords.length} metadado(s) de fichas privadas ocultas? Rascunhos somente locais serão preservados.`);
+  if (!confirmed) return;
+  const removed = new Set(remoteRecords.map((sheet) => sheet.id));
+  state.hiddenSheets = state.hiddenSheets.filter((sheet) => !removed.has(sheet.id));
+  persistLocalOnly();
+  renderApp();
+  setSaveStatus(`${removed.size} metadado(s) oculto(s) removido(s).`);
+}
+
+function isSheetVisibleToSession(sheet, user = state.authUser) {
+  if (!sheet) return false;
+  if (sheet.hiddenOnly) return false;
+  if (!sheet.isPrivate) return true;
+  // Rascunho local sem responsável: compatível com o comportamento anterior e
+  // restrito a este navegador. Se tiver responsável, a conta é a autoridade.
+  if (sheet.localOnly && !sheet.ownerId) return true;
+  return Boolean(user && sheet.ownerId && sheet.ownerId === user.id);
+}
+
+function filterVisibleSheets(sheets) {
+  return (Array.isArray(sheets) ? sheets : []).filter((sheet) => isSheetVisibleToSession(sheet));
+}
+
+function splitSheetsForSession(sheets) {
+  const visible = [];
+  const hidden = [];
+  for (const sheet of Array.isArray(sheets) ? sheets : []) {
+    (isSheetVisibleToSession(sheet) ? visible : hidden).push(sheet);
+  }
+  return { visible, hidden };
+}
+
+function reconcileSheetsWithSession() {
+  state.hiddenSheets ||= [];
+  const user = state.authUser;
+  const visible = new Map();
+  const hidden = new Map();
+
+  for (const sheet of [...state.sheets, ...state.hiddenSheets]) {
+    if (!sheet?.id) continue;
+    const target = isSheetVisibleToSession(sheet, user) ? visible : hidden;
+    const previous = target.get(sheet.id);
+    if (!previous || isNewerSheet(sheet, previous)) target.set(sheet.id, sheet);
+  }
+
+  state.sheets = [...visible.values()].sort((a, b) => timestampValue(b.updatedAt) - timestampValue(a.updatedAt));
+  // Um registro oculto é apenas uma trava local. Quando a versão autorizada
+  // chega do servidor, a cópia oculta do mesmo id deixa de ser necessária.
+  for (const id of visible.keys()) hidden.delete(id);
+  state.hiddenSheets = [...hidden.values()].sort((a, b) => timestampValue(b.updatedAt) - timestampValue(a.updatedAt));
+  if (!state.sheets.some((sheet) => sheet.id === state.activeId)) {
+    state.activeId = state.sheets[0]?.id || null;
+    if (!state.activeId && (state.view === "editor" || state.view === "auth")) state.view = "home";
+  }
+}
+
+function canChangePrivacy(sheet) {
+  if (!sheet || !state.authUser) return false;
+  return !sheet.ownerId || sheet.ownerId === state.authUser.id;
 }
 
 function getInitialState() {
@@ -423,6 +877,15 @@ function getInitialState() {
     activeCampaignId: null,
     simulation: { count: 100, side1: [{ mode: "random", sheetId: "", level: 10 }], side2: [{ mode: "random", sheetId: "", level: 10 }] },
     simulationResult: null,
+    hiddenSheets: [],
+    authUser: null,
+    authAvailable: false,
+    authStatus: "idle",
+    authError: "",
+    authNotice: "",
+    authRecoveryCode: "",
+    authSubmitting: false,
+    authTab: "login",
   };
 }
 
@@ -452,6 +915,38 @@ document.addEventListener("click", (event) => {
     return;
   }
 
+  if (action === "open-auth") {
+    state.view = "auth";
+    state.authError = "";
+    state.authNotice = "";
+    renderApp();
+    return;
+  }
+
+  if (action === "auth-tab") {
+    state.authTab = button.dataset.tab || "login";
+    state.authError = "";
+    state.authNotice = "";
+    persistLocalOnly();
+    renderApp();
+    return;
+  }
+
+  if (action === "auth-submit") {
+    submitAuthForm();
+    return;
+  }
+
+  if (action === "auth-logout") {
+    logoutAccount();
+    return;
+  }
+
+  if (action === "auth-recovery-code") {
+    generateRecoveryCode();
+    return;
+  }
+
   if (action === "wiki-home") {
     openWikiPage(WIKI_ROOT_PATH, true);
     return;
@@ -468,6 +963,11 @@ document.addEventListener("click", (event) => {
     return;
   }
 
+  if (action === "wiki-search-open") {
+    openWikiPage(button.dataset.path || WIKI_ROOT_PATH, true, button.dataset.heading || "");
+    return;
+  }
+
   if (action === "new-sheet") {
     createSheetFromForm();
     return;
@@ -478,12 +978,13 @@ document.addEventListener("click", (event) => {
     return;
   }
 
+  if (action === "clear-hidden-cache") {
+    clearHiddenCache();
+    return;
+  }
+
   if (action === "open-sheet") {
-    state.activeId = button.dataset.id;
-    state.view = "editor";
-    state.activeTab = "ficha";
-    persistNow();
-    renderApp();
+    openSheetById(button.dataset.id);
     return;
   }
 
@@ -540,15 +1041,63 @@ document.addEventListener("click", (event) => {
   if (!sheet) return;
 
   if (action === "switch-tab") {
-    state.activeTab = button.dataset.tab;
     persistNow();
+    state.activeTab = button.dataset.tab;
     renderApp();
+    return;
+  }
+
+  if (action === "add-note") {
+    if (!canGrowNotes(sheet, 1)) {
+      setNoteSaveStatus("Limite total de anotações atingido.");
+      return;
+    }
+    sheet.notes.push(normalizeNote({ titulo: "", texto: "" }));
+    touchSheet(sheet);
+    state.activeTab = "anotacoes";
+    renderApp();
+    const lastIndex = sheet.notes.length - 1;
+    const field = document.querySelector(`[data-note-field="titulo"][data-index="${lastIndex}"]`);
+    if (field && typeof field.focus === "function") field.focus();
+    return;
+  }
+
+  if (action === "delete-note") {
+    const index = Number(button.dataset.index);
+    const note = sheet.notes[index];
+    if (!note) return;
+    const hasContent = Boolean(String(note.titulo || "").trim() || String(note.texto || "").trim());
+    const confirmed = !hasContent || typeof window.confirm !== "function" || window.confirm("Excluir esta anotação? A ação será salva automaticamente.");
+    if (!confirmed) return;
+    sheet.notes.splice(index, 1);
+    touchSheet(sheet);
+    renderApp();
+    setNoteSaveStatus("Anotação excluída");
+    return;
+  }
+
+  if (action === "confirm-portrait") {
+    confirmPortraitUpload(sheet);
+    return;
+  }
+
+  if (action === "cancel-portrait") {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Prévia cancelada.", kind: "" };
+    renderApp();
+    return;
+  }
+
+  if (action === "remove-portrait") {
+    removePortrait(sheet);
     return;
   }
 
   if (action === "level-up") {
     sheet.level = clamp(parseNumber(sheet.level, 1) + 1, 1, MAX_LEVEL);
+    const gained = grantLevelAttributePoints(sheet);
     clampSubclasses(sheet);
+    if (gained) setSaveStatus(`+${gained} ponto(s) de atributo`);
     touchAndRender(sheet);
     return;
   }
@@ -667,7 +1216,13 @@ document.addEventListener("click", (event) => {
   if (!nextPath) return;
 
   event.preventDefault();
-  openWikiPage(nextPath, true);
+  let heading = "";
+  try {
+    heading = link.hash ? decodeURIComponent(link.hash.slice(1)) : "";
+  } catch (_) {
+    heading = link.hash.slice(1);
+  }
+  openWikiPage(nextPath, true, heading);
 });
 
 document.addEventListener("input", (event) => {
@@ -698,7 +1253,11 @@ document.addEventListener("input", (event) => {
   if (target.matches("[data-wiki-search]")) {
     state.wikiSearch = target.value;
     persistLocalOnly();
-    renderApp();
+    if (wikiSearchTimer) window.clearTimeout(wikiSearchTimer);
+    wikiSearchTimer = window.setTimeout(() => {
+      wikiSearchTimer = 0;
+      refreshWikiSearchResultsOnly();
+    }, WIKI_SEARCH_DEBOUNCE);
     return;
   }
 
@@ -724,14 +1283,60 @@ document.addEventListener("input", (event) => {
     return;
   }
 
-  if (target.matches("[data-local-only]")) {
-    sheet.localOnly = target.checked;
+  if (target.matches("[data-private-sheet]")) {
+    if (!canChangePrivacy(sheet)) {
+      setSaveStatus("Somente o responsável pode alterar a privacidade.");
+      renderApp();
+      return;
+    }
+    sheet.isPrivate = Boolean(target.checked);
+    if (sheet.isPrivate && state.authUser) sheet.ownerId = state.authUser.id;
     touchSheet(sheet);
     renderApp();
     return;
   }
 
+  if (target.matches("[data-local-only]")) {
+    sheet.localOnly = Boolean(target.checked);
+    touchSheet(sheet);
+    renderApp();
+    return;
+  }
+
+  if (target.matches("[data-note-field]")) {
+    const note = sheet.notes[Number(target.dataset.index)];
+    if (!note) return;
+    const field = target.dataset.noteField === "titulo" ? "titulo" : "texto";
+    const previous = String(note[field] || "");
+    let next = String(target.value);
+    const limit = field === "titulo" ? NOTE_TITLE_LIMIT : NOTE_TEXT_LIMIT;
+    // Conteúdo importado pode ser maior que o limite atual. Não o truncamos
+    // na primeira edição; permitimos manter o tamanho antigo e só impedimos
+    // que cresça ainda mais.
+    next = next.slice(0, Math.max(limit, previous.length));
+    const delta = next.length - previous.length;
+    if (delta > 0) {
+      const otherNotesLength = notesTotalLength(sheet) - previous.length;
+      // Se a ficha legada já passa do teto, preserva o tamanho que ela tinha
+      // e apenas impede crescimento; nunca encolhe o texto na primeira edição.
+      const allowedLength = Math.max(previous.length, NOTE_TOTAL_LIMIT - otherNotesLength);
+      if (next.length > allowedLength) {
+        next = next.slice(0, allowedLength);
+        target.value = next;
+        setNoteSaveStatus("Limite total de anotações atingido.");
+      }
+    }
+    note[field] = next;
+    const counter = document.querySelector(`[data-note-count="${target.dataset.index}"]`);
+    if (counter) counter.textContent = `${formatNumber(String(note.texto || "").length)}/${formatNumber(NOTE_TEXT_LIMIT)} caracteres`;
+    touchSheet(sheet);
+    return;
+  }
+
   if (target.matches("[data-bind]")) {
+    // Propriedade, privacidade e imagem são controladas pela conta e pelo
+    // backend; um campo injetado no DOM não pode alterá-las.
+    if (["ownerId", "owner_id", "isPrivate", "is_private", "imagePath"].includes(target.dataset.bind)) return;
     setByPath(sheet, target.dataset.bind, target.value);
     if (target.dataset.bind === "name") updateActiveTitle(sheet);
     touchSheet(sheet);
@@ -745,7 +1350,9 @@ document.addEventListener("input", (event) => {
     setByPath(sheet, path, value);
     if (path === "level") {
       target.value = value;
+      const gained = grantLevelAttributePoints(sheet);
       clampSubclasses(sheet);
+      if (gained) setSaveStatus(`+${gained} ponto(s) de atributo`);
     }
     touchSheet(sheet);
     refreshCalculations();
@@ -831,6 +1438,12 @@ document.addEventListener("input", (event) => {
   }
 });
 
+// O flush do servidor é assíncrono e não pode terminar durante o fechamento
+// da página. Gravar a cópia local aqui evita perder a última digitação antes
+// do reload; o próximo carregamento reconcilia a versão mais nova.
+window.addEventListener("pagehide", () => persistLocalOnly());
+window.addEventListener("beforeunload", () => persistLocalOnly());
+
 document.addEventListener("change", (event) => {
   const target = event.target;
 
@@ -883,6 +1496,11 @@ document.addEventListener("change", (event) => {
   }
 
   if (!sheet) return;
+
+  if (target.matches("[data-portrait-input]")) {
+    handlePortraitSelection(sheet, target.files?.[0]);
+    return;
+  }
 
   if (target.matches("[data-class-select]")) {
     sheet.className = target.value;
@@ -944,6 +1562,7 @@ function renderApp() {
 function renderMainContent() {
   if (state.view === "wiki") return renderWiki();
   if (state.view === "simulation") return renderSimulationPage();
+  if (state.view === "auth") return renderAuth();
   if (state.view === "editor" && getActiveSheet()) return renderEditor(getActiveSheet());
   return renderHome();
 }
@@ -951,7 +1570,7 @@ function renderMainContent() {
 function renderHeader() {
   const sheet = getActiveSheet();
   const isEditing = state.view === "editor" && sheet;
-  const title = state.view === "wiki" ? "Wiki" : state.view === "simulation" ? "Simulação" : isEditing ? escapeHtml(sheet.name || "Ficha sem nome") : "Fichas";
+  const title = state.view === "wiki" ? "Wiki" : state.view === "simulation" ? "Simulação" : state.view === "auth" ? "Conta" : isEditing ? escapeHtml(sheet.name || "Ficha sem nome") : "Fichas";
   return `
     <header class="topbar">
       <div class="brand">
@@ -967,12 +1586,99 @@ function renderHeader() {
         <button type="button" class="ghost-button" data-action="open-wiki">Wiki</button>
         <button type="button" class="ghost-button" data-action="open-simulation">Simulação</button>
         ${
+          state.authUser
+            ? `<span class="badge hot" title="Conta conectada">@${escapeHtml(state.authUser.handle || state.authUser.id || "jogador")}</span>
+               <button type="button" class="ghost-button" data-action="open-auth">Conta</button>
+               <button type="button" class="ghost-button" data-action="auth-logout">Sair</button>`
+            : `<button type="button" class="primary-button" data-action="open-auth">Entrar</button>`
+        }
+        ${
           isEditing
             ? `<button type="button" class="primary-button" data-action="export-pdf">Exportar PDF</button>`
             : ""
         }
       </div>
     </header>
+  `;
+}
+
+function renderAuth() {
+  if (!state.authAvailable) {
+    return `
+      <section class="auth-layout">
+        <div class="panel auth-panel">
+          <div class="panel-title"><h2>Conta indisponível</h2></div>
+          <p class="empty-state">O servidor não foi configurado com a chave service_role do Supabase. Cadastro, login e fichas privadas exigem essa configuração.</p>
+        </div>
+      </section>
+    `;
+  }
+
+  if (state.authUser) {
+    return `
+      <section class="auth-layout">
+        <div class="panel auth-panel">
+          <div class="panel-title">
+            <h2>Conta conectada</h2>
+            <span class="badge hot">@${escapeHtml(state.authUser.handle || state.authUser.id || "jogador")}</span>
+          </div>
+          <div class="auth-message ${state.authError ? "error" : state.authNotice ? "notice" : ""}" data-auth-message>${escapeHtml(state.authError || state.authNotice || "")}</div>
+          <p class="tiny">Identificador: ${escapeHtml(state.authUser.email || state.authUser.id || "-")}</p>
+          <div class="auth-actions">
+            <button type="button" class="ghost-button" data-action="auth-recovery-code" ${state.authSubmitting ? "disabled" : ""}>${state.authSubmitting ? "Gerando..." : "Gerar código de recuperação"}</button>
+            <button type="button" class="danger-button" data-action="auth-logout" ${state.authSubmitting ? "disabled" : ""}>Sair da conta</button>
+          </div>
+          ${
+            state.authRecoveryCode
+              ? `<div class="recovery-code"><span>Código de recuperação (válido por 1 hora)</span><strong>${escapeHtml(state.authRecoveryCode)}</strong><small>Ele não é salvo no navegador. Guarde-o em local seguro.</small></div>`
+              : ""
+          }
+          <p class="tiny">Fichas privadas pertencem a esta conta. O logout oculta todas elas deste navegador.</p>
+        </div>
+      </section>
+    `;
+  }
+
+  const tab = ["login", "register", "recover"].includes(state.authTab) ? state.authTab : "login";
+  const tabButton = (key, label) => `<button type="button" class="tab-button ${tab === key ? "active" : ""}" data-action="auth-tab" data-tab="${key}">${label}</button>`;
+  return `
+    <section class="auth-layout">
+      <div class="panel auth-panel">
+        <div class="panel-title"><h2>${tab === "login" ? "Entrar" : tab === "register" ? "Criar conta" : "Recuperar acesso"}</h2></div>
+        <nav class="tabbar auth-tabs" aria-label="Opções de conta">
+          ${tabButton("login", "Entrar")}
+          ${tabButton("register", "Criar conta")}
+          ${tabButton("recover", "Recuperar")}
+        </nav>
+        <div class="auth-message ${state.authError ? "error" : state.authNotice ? "notice" : ""}" data-auth-message>${escapeHtml(state.authError || state.authNotice || "")}</div>
+        ${tab === "login" ? `
+          <form class="auth-form" onsubmit="return false">
+            <label class="field"><span>Usuário ou e-mail</span><input data-auth-field="identifier" autocomplete="username" /></label>
+            <label class="field"><span>Senha</span><input type="password" data-auth-field="password" autocomplete="current-password" /></label>
+            <button type="button" class="primary-button" data-action="auth-submit" ${state.authSubmitting ? "disabled" : ""}>${state.authSubmitting ? "Entrando..." : "Entrar"}</button>
+          </form>
+        ` : ""}
+        ${tab === "register" ? `
+          <form class="auth-form" onsubmit="return false">
+            <label class="field"><span>Nome de usuário</span><input data-auth-field="handle" autocomplete="username" placeholder="3 a 32 caracteres" /></label>
+            <label class="field"><span>E-mail</span><input type="email" data-auth-field="email" autocomplete="email" /></label>
+            <label class="field"><span>Senha</span><input type="password" data-auth-field="password" autocomplete="new-password" /></label>
+            <label class="field"><span>Confirmar senha</span><input type="password" data-auth-field="confirmPassword" autocomplete="new-password" /></label>
+            <button type="button" class="primary-button" data-action="auth-submit" ${state.authSubmitting ? "disabled" : ""}>${state.authSubmitting ? "Criando conta..." : "Criar conta"}</button>
+          </form>
+          <p class="tiny">O cadastro gera um código de recuperação de uso único. Ele será exibido uma vez.</p>
+        ` : ""}
+        ${tab === "recover" ? `
+          <form class="auth-form" onsubmit="return false">
+            <label class="field"><span>Código de recuperação</span><input data-auth-field="code" placeholder="DES-XXXX-XXXX-XXXX" autocomplete="off" /></label>
+            <label class="field"><span>Nova senha</span><input type="password" data-auth-field="newPassword" autocomplete="new-password" /></label>
+            <label class="field"><span>Confirmar nova senha</span><input type="password" data-auth-field="confirmPassword" autocomplete="new-password" /></label>
+            <button type="button" class="primary-button" data-action="auth-submit" ${state.authSubmitting ? "disabled" : ""}>${state.authSubmitting ? "Redefinindo..." : "Redefinir senha"}</button>
+          </form>
+          <p class="tiny">Este sistema não envia e-mail de recuperação. Use o código gerado no cadastro ou na área da conta.</p>
+        ` : ""}
+      </div>
+    </section>
   `;
 }
 
@@ -1005,9 +1711,14 @@ function renderHome() {
           <textarea data-home-field="description" placeholder="Conceito, origem, campanha"></textarea>
         </label>
         <label class="inline-field">
+          <input type="checkbox" data-home-field="isPrivate" ${state.authUser ? "" : "disabled"} />
+          <span>Privada (somente minha conta)</span>
+        </label>
+        <label class="inline-field">
           <input type="checkbox" data-home-field="localOnly" />
           <span>Ficha invisível (somente local)</span>
         </label>
+        ${state.authUser ? "" : `<p class="tiny"><button type="button" class="link-button" data-action="open-auth">Entre na sua conta</button> para criar fichas privadas.</p>`}
         <button type="button" class="primary-button" data-action="new-sheet">Criar ficha</button>
         <button type="button" class="ghost-button" data-action="open-wiki">Abrir wiki do sistema</button>
         <hr />
@@ -1021,6 +1732,8 @@ function renderHome() {
           <div class="card-actions">
             <span class="badge ${serverOnline ? "hot" : ""}">${databaseStatusText()}</span>
             <span class="badge hot">${visibleSheets.length} fichas</span>
+            ${(state.hiddenSheets || []).length ? `<span class="badge" title="Registros privados de outra sessão: metadados mínimos, sem conteúdo da ficha">${state.hiddenSheets.length} oculta(s)</span>` : ""}
+            ${(state.hiddenSheets || []).some((sheet) => !sheet.localOnly) ? `<button type="button" class="ghost-button" data-action="clear-hidden-cache" title="Remove do navegador apenas os metadados de fichas privadas ocultas">Limpar metadados ocultos</button>` : ""}
             ${campaign ? `<button type="button" class="ghost-button" data-action="clear-campaign">Fichas sem campanha</button>` : ""}
             <button type="button" class="ghost-button" data-action="refresh-sheets">Atualizar</button>
           </div>
@@ -1058,12 +1771,15 @@ function renderWiki() {
           <button type="button" class="ghost-button" data-action="wiki-back" ${state.wikiHistory.length ? "" : "disabled"}>Voltar</button>
         </div>
         <label class="field wiki-search">
-          <span>Buscar seção</span>
-          <input data-wiki-search value="${escapeAttr(state.wikiSearch || "")}" placeholder="Classe, magia, condição" />
+          <span>Buscar na wiki</span>
+          <input data-wiki-search value="${escapeAttr(state.wikiSearch || "")}" placeholder="Classe, magia, condição" autocomplete="off" />
         </label>
+        <div id="wiki-search-results" class="wiki-search-results" aria-live="polite">
+          ${renderWikiSearchResults()}
+        </div>
         ${renderWikiCreationSummary()}
-        <nav class="wiki-nav" aria-label="Seções da wiki">
-          ${renderWikiNav(currentPath)}
+        <nav id="wiki-nav-links" class="wiki-nav" aria-label="Seções da wiki">
+          ${renderWikiNavLinks(currentPath)}
         </nav>
       </aside>
       <section class="panel wiki-panel">
@@ -1081,6 +1797,10 @@ function renderWiki() {
 }
 
 function renderWikiNav(currentPath) {
+  return renderWikiNavLinks(currentPath);
+}
+
+function renderWikiNavLinks(currentPath) {
   const search = normalizeText(state.wikiSearch || "");
   const sections = WIKI_NAV_SECTIONS.map((section) => {
     const links = section.links.filter((link) => {
@@ -1104,6 +1824,49 @@ function renderWikiNav(currentPath) {
       </div>
     </div>
   `).join("");
+}
+
+function refreshWikiSearchResultsOnly() {
+  if (state.view !== "wiki") return;
+  const results = document.getElementById("wiki-search-results");
+  if (!results) return;
+  results.innerHTML = renderWikiSearchResults();
+  const nav = document.getElementById("wiki-nav-links");
+  if (nav) nav.innerHTML = renderWikiNavLinks(state.wikiPath || WIKI_ROOT_PATH);
+}
+
+function renderWikiSearchResults() {
+  const query = String(state.wikiSearch || "").trim();
+  if (!query) {
+    return `<p class="wiki-search-hint">Digite um termo para buscar em títulos, seções e conteúdo da wiki.</p>`;
+  }
+  if (wikiSearchIndexStatus === "loading") {
+    return `<div class="empty-state">Carregando índice de busca…</div>`;
+  }
+  if (wikiSearchIndexStatus === "error" || typeof window.DesordemSearch?.searchWiki !== "function") {
+    return `<div class="empty-state">Busca indisponível. Verifique se wiki-search.js e wiki-search-index.json foram carregados.</div>`;
+  }
+
+  const engine = window.DesordemSearch;
+  const results = engine.searchWiki(query, wikiSearchIndex, { limit: 12 });
+  if (!results.length) {
+    return `<div class="empty-state">Nenhum resultado para "${escapeHtml(query)}".</div>`;
+  }
+
+  return `
+    <div class="wiki-search-result-list">
+      ${results.map((result) => `
+        <button type="button" class="wiki-result" data-action="wiki-search-open" data-path="${escapeAttr(result.path)}" data-heading="${escapeAttr(result.headingId || "")}">
+          <span class="wiki-result-title">${engine.highlight(result.title, query)}</span>
+          <span class="wiki-result-meta">
+            ${result.section ? `<span>${engine.highlight(result.section, query)}</span>` : ""}
+            <span class="wiki-result-kind">${escapeHtml(result.kind === "tabela" ? "Tabela" : "Página")}</span>
+          </span>
+          <span class="wiki-result-snippet">${result.headingText ? `<strong>${engine.highlight(result.headingText, query)}</strong> — ` : ""}${engine.highlight(result.snippet, query)}</span>
+        </button>
+      `).join("")}
+    </div>
+  `;
 }
 
 function renderWikiCreationSummary() {
@@ -1185,17 +1948,26 @@ function wikiStatusText(currentPath) {
 function renderSheetCard(sheet) {
   const rules = getClassRules(sheet.className);
   const updated = sheet.updatedAt ? new Date(sheet.updatedAt).toLocaleString("pt-BR") : "";
+  const portrait = portraitUrl(sheet);
   return `
     <article class="sheet-card">
-      <div>
-        <h3>${escapeHtml(sheet.name || "Ficha sem nome")}</h3>
-        <p class="tiny">${escapeHtml(sheet.description || "Sem descrição")}</p>
+      <div class="sheet-card-head">
+        <div class="sheet-card-copy">
+          <h3>${escapeHtml(sheet.name || "Ficha sem nome")}</h3>
+          <p class="tiny">${escapeHtml(sheet.description || "Sem descrição")}</p>
+        </div>
+        ${
+          portrait
+            ? `<img class="sheet-card-portrait" src="${escapeAttr(portrait)}" alt="Retrato de ${escapeAttr(sheet.name || "personagem")}" loading="lazy" />`
+            : `<span class="sheet-card-portrait placeholder" aria-hidden="true">${escapeHtml(sheetInitials(sheet.name))}</span>`
+        }
       </div>
       <div class="sheet-meta">
         <span class="badge hot">${escapeHtml(sheet.className)}</span>
         <span class="badge">Nível ${formatNumber(sheet.level || 1)}</span>
         <span class="badge">PV base ${formatNumber(rules.lifeBase)}</span>
         ${sheet.localOnly ? `<span class="badge">Invisível</span>` : ``}
+        ${sheet.isPrivate ? `<span class="badge">Privada</span>` : ``}
       </div>
       <span class="tiny">Atualizada: ${escapeHtml(updated)}</span>
       <div class="card-actions">
@@ -1218,14 +1990,19 @@ function renderEditor(sheet) {
   return `
     <section class="editor-layout">
       <div class="editor-head">
-        <div class="editor-title">
-          <h2>${escapeHtml(sheet.name || "Ficha sem nome")}</h2>
-          <div class="sheet-meta">
-            <span class="badge hot">${escapeHtml(sheet.className)}</span>
-            <span class="badge">Nível ${formatNumber(sheet.level || 1)}</span>
-            ${sheet.localOnly ? `<span class="badge">Invisível</span>` : ``}
-            <span class="badge" data-calc="trained-summary">Treinadas 0/0</span>
+        <div class="editor-identity">
+          <div class="editor-title">
+            <h2>${escapeHtml(sheet.name || "Ficha sem nome")}</h2>
+            <div class="sheet-meta">
+              <span class="badge hot">${escapeHtml(sheet.className)}</span>
+              <span class="badge">Nível ${formatNumber(sheet.level || 1)}</span>
+              ${sheet.localOnly ? `<span class="badge">Invisível</span>` : ``}
+              ${sheet.isPrivate ? `<span class="badge">Privada</span>` : `<span class="badge">Pública</span>`}
+              ${sheet.ownerId ? `<span class="badge">Responsável: ${escapeHtml(sheet.ownerId === state.authUser?.id ? state.authUser?.handle || "você" : "outra conta")}</span>` : ""}
+              <span class="badge" data-calc="trained-summary">Treinadas 0/0</span>
+            </div>
           </div>
+          ${renderPortraitManager(sheet)}
         </div>
         <div class="combat-stance">
           <label class="field">
@@ -1233,6 +2010,10 @@ function renderEditor(sheet) {
             <select data-posture-select>
               ${postureOptions(posture)}
             </select>
+          </label>
+          <label class="inline-field">
+            <input type="checkbox" data-private-sheet ${sheet.isPrivate ? "checked" : ""} ${canChangePrivacy(sheet) ? "" : "disabled"} />
+            <span>Privada (somente minha conta)</span>
           </label>
           <label class="inline-field">
             <input type="checkbox" data-local-only ${sheet.localOnly ? "checked" : ""} />
@@ -1258,8 +2039,260 @@ function renderEditor(sheet) {
       ${renderAbilitiesTab(sheet)}
       ${renderModifiersTab(sheet)}
       ${renderStatsTab(sheet)}
+      ${renderNotesTab(sheet)}
     </section>
   `;
+}
+
+function renderNotesTab(sheet) {
+  const notes = Array.isArray(sheet?.notes) ? sheet.notes : [];
+  const pending = pendingSaveIds.has(sheet.id);
+  const total = notesTotalLength(sheet);
+  return `
+    <section class="tab-panel ${state.activeTab === "anotacoes" ? "active" : ""}" data-panel="anotacoes">
+      <div class="panel notes-panel">
+        <div class="notes-heading">
+          <div>
+            <h3>Anotações</h3>
+            <p class="tiny">Registros livres desta ficha. Cada bloco é salvo separadamente, mas todos pertencem ao mesmo personagem.</p>
+          </div>
+          <div class="notes-toolbar">
+            <span class="badge">${formatNumber(notes.length)} bloco(s)</span>
+            <span class="tiny" data-note-save-status>${pending ? "Alterações pendentes" : "Salvo"}</span>
+            <button type="button" class="primary-button" data-action="add-note">Nova anotação</button>
+          </div>
+        </div>
+        ${
+          notes.length
+            ? `<div class="notes-grid">${notes.map((note, index) => renderNoteBlock(note, index)).join("")}</div>`
+            : `<div class="notes-empty">
+                 <strong>Nada anotado ainda.</strong>
+                 <span>Crie o primeiro bloco para registrar pistas, NPCs, teorias ou o que aconteceu na sessão.</span>
+                 <button type="button" class="ghost-button" data-action="add-note">Criar primeira anotação</button>
+               </div>`
+        }
+        <p class="tiny notes-limit">Limite técnico: ${formatNumber(NOTE_TEXT_LIMIT)} caracteres por bloco e ${formatNumber(NOTE_TOTAL_LIMIT)} no total desta ficha. Atualmente: ${formatNumber(total)}.</p>
+      </div>
+    </section>
+  `;
+}
+
+function renderNoteBlock(note, index) {
+  const title = String(note?.titulo || "");
+  const text = String(note?.texto || "");
+  return `
+    <article class="note-block" data-note-index="${index}">
+      <div class="note-head">
+        <label class="field note-title-field">
+          <span>Título</span>
+          <input data-note-field="titulo" data-index="${index}" value="${escapeAttr(title)}" maxlength="${NOTE_TITLE_LIMIT}" placeholder="Ex.: Pistas da taverna" autocomplete="off" />
+        </label>
+        <button type="button" class="danger-button note-delete" data-action="delete-note" data-index="${index}" title="Excluir esta anotação">Excluir</button>
+      </div>
+      <label class="field note-text-field">
+        <span>Anotação</span>
+        <textarea data-note-field="texto" data-index="${index}" maxlength="${NOTE_TEXT_LIMIT}" rows="6" placeholder="Escreva aqui o que precisa lembrar...">${escapeHtml(text)}</textarea>
+      </label>
+      <div class="note-foot">
+        <span class="tiny" data-note-count="${index}">${formatNumber(text.length)}/${formatNumber(NOTE_TEXT_LIMIT)} caracteres</span>
+        <span class="tiny">Salvamento automático</span>
+      </div>
+    </article>
+  `;
+}
+
+function sheetInitials(name) {
+  const parts = String(name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (!parts.length) return "?";
+  return parts
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join("")
+    .toLocaleUpperCase("pt-BR");
+}
+
+function portraitUrl(sheet) {
+  if (!sheet?.imagePath) return "";
+  // O endpoint usa Cache-Control privado. O token do caminho muda a cada
+  // substituição e evita mostrar a imagem antiga do cache do navegador.
+  return `${API_BASE}/images/${encodeURIComponent(sheet.id)}?v=${encodeURIComponent(sheet.imagePath)}`;
+}
+
+function canEditPortrait(sheet) {
+  if (!sheet) return false;
+  if (!sheet.ownerId) return true;
+  return Boolean(state.authUser && state.authUser.id === sheet.ownerId);
+}
+
+function renderPortraitManager(sheet) {
+  const draft = imageDraft && imageDraft.sheetId === sheet.id ? imageDraft : null;
+  const preview = draft?.dataUrl || portraitUrl(sheet);
+  const busy = imageBusySheetId === sheet.id;
+  const message = imageMessage && imageMessage.sheetId === sheet.id ? imageMessage : null;
+  const canEdit = canEditPortrait(sheet);
+  return `
+    <div class="portrait-manager">
+      <div class="portrait-frame ${preview ? "has-image" : "is-empty"}">
+        ${
+          preview
+            ? `<img src="${escapeAttr(preview)}" alt="Retrato de ${escapeAttr(sheet.name || "personagem")}" />`
+            : `<span aria-hidden="true">${escapeHtml(sheetInitials(sheet.name))}</span>`
+        }
+      </div>
+      <div class="portrait-controls">
+        ${
+          canEdit
+            ? `<div class="portrait-actions">
+                 <label class="ghost-button portrait-picker ${busy ? "is-busy" : ""}">
+                   ${draft ? "Trocar arquivo" : "Escolher imagem"}
+                   <input type="file" accept="image/png,image/jpeg,image/webp" data-portrait-input ${busy ? "disabled" : ""} />
+                 </label>
+                 ${
+                   draft
+                     ? `<button type="button" class="primary-button" data-action="confirm-portrait" ${busy ? "disabled" : ""}>${busy ? "Enviando..." : "Confirmar envio"}</button>
+                        <button type="button" class="ghost-button" data-action="cancel-portrait" ${busy ? "disabled" : ""}>Cancelar</button>`
+                     : ""
+                 }
+                 ${
+                   sheet.imagePath && !draft
+                     ? `<button type="button" class="danger-button" data-action="remove-portrait" ${busy ? "disabled" : ""}>Remover retrato</button>`
+                     : ""
+                 }
+               </div>`
+            : `<span class="tiny">Somente o responsável pela ficha pode alterar o retrato.</span>`
+        }
+        ${draft ? `<span class="tiny">Prévia local: ${escapeHtml(draft.name || "imagem")} · ${formatNumber(Math.round((draft.size || 0) / 1024))} KB</span>` : ""}
+        ${message?.text ? `<span class="tiny portrait-message ${escapeAttr(message.kind || "")}">${escapeHtml(message.text)}</span>` : ""}
+        ${canEdit ? `<span class="tiny">PNG, JPG ou WEBP · até 5 MB. O arquivo só é enviado após a confirmação.</span>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function handlePortraitSelection(sheet, file) {
+  if (!sheet?.id) return;
+  if (!canEditPortrait(sheet)) {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Somente o responsável pela ficha pode alterar o retrato.", kind: "error" };
+    renderApp();
+    return;
+  }
+  imageMessage = { sheetId: sheet.id, text: "", kind: "" };
+  if (!file) return;
+
+  const type = String(file.type || "").toLowerCase();
+  if (!ALLOWED_IMAGE_TYPES.includes(type)) {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Formato inválido. Use PNG, JPG ou WEBP.", kind: "error" };
+    renderApp();
+    return;
+  }
+  if (!file.size) {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "O arquivo está vazio.", kind: "error" };
+    renderApp();
+    return;
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "A imagem passa de 5 MB. Escolha um arquivo menor.", kind: "error" };
+    renderApp();
+    return;
+  }
+  if (typeof FileReader !== "function") {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Este navegador não consegue pré-visualizar a imagem.", kind: "error" };
+    renderApp();
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result !== "string" || !reader.result.startsWith("data:image/")) {
+      imageDraft = null;
+      imageMessage = { sheetId: sheet.id, text: "Não foi possível ler a imagem.", kind: "error" };
+      renderApp();
+      return;
+    }
+    imageDraft = {
+      sheetId: sheet.id,
+      dataUrl: reader.result,
+      name: file.name || "imagem",
+      size: file.size,
+      type,
+    };
+    imageMessage = { sheetId: sheet.id, text: "Prévia pronta. Confirme para enviar.", kind: "info" };
+    renderApp();
+  };
+  reader.onerror = () => {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Falha ao ler o arquivo escolhido.", kind: "error" };
+    renderApp();
+  };
+  reader.readAsDataURL(file);
+}
+
+async function confirmPortraitUpload(sheet) {
+  const draft = imageDraft;
+  if (!sheet?.id || !draft || draft.sheetId !== sheet.id || imageBusySheetId) return;
+  if (!canEditPortrait(sheet)) {
+    imageDraft = null;
+    imageMessage = { sheetId: sheet.id, text: "Somente o responsável pela ficha pode alterar o retrato.", kind: "error" };
+    renderApp();
+    return;
+  }
+  imageBusySheetId = sheet.id;
+  imageMessage = { sheetId: sheet.id, text: "Enviando imagem...", kind: "info" };
+  renderApp();
+  let uploaded = false;
+  try {
+    const response = await apiRequest(`/images/${encodeURIComponent(sheet.id)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataUrl: draft.dataUrl }),
+    });
+    const payload = await response.json().catch(() => null);
+    const nextImagePath = payload?.imagePath || "";
+    if (!nextImagePath) throw new Error("O servidor não devolveu o caminho da imagem.");
+    sheet.imagePath = nextImagePath;
+    uploaded = true;
+    imageMessage = { sheetId: sheet.id, text: "Retrato atualizado.", kind: "ok" };
+    persistLocalOnly();
+  } catch (error) {
+    imageMessage = { sheetId: sheet.id, text: error.message || "Não foi possível enviar a imagem.", kind: "error" };
+  } finally {
+    imageBusySheetId = "";
+    if (uploaded) imageDraft = null;
+    renderApp();
+  }
+}
+
+async function removePortrait(sheet) {
+  if (!sheet?.id || !sheet.imagePath || imageBusySheetId) return;
+  if (!canEditPortrait(sheet)) {
+    imageMessage = { sheetId: sheet.id, text: "Somente o responsável pela ficha pode alterar o retrato.", kind: "error" };
+    renderApp();
+    return;
+  }
+  const confirmed = typeof window.confirm !== "function" || window.confirm("Remover o retrato desta ficha? A imagem será apagada do servidor.");
+  if (!confirmed) return;
+  imageBusySheetId = sheet.id;
+  imageMessage = { sheetId: sheet.id, text: "Removendo retrato...", kind: "info" };
+  renderApp();
+  try {
+    await apiRequest(`/images/${encodeURIComponent(sheet.id)}`, { method: "DELETE" });
+    sheet.imagePath = "";
+    imageMessage = { sheetId: sheet.id, text: "Retrato removido.", kind: "ok" };
+    persistLocalOnly();
+  } catch (error) {
+    imageMessage = { sheetId: sheet.id, text: error.message || "Não foi possível remover o retrato.", kind: "error" };
+  } finally {
+    imageBusySheetId = "";
+    renderApp();
+  }
 }
 
 function renderSheetTab(sheet) {
@@ -1326,7 +2359,8 @@ function renderSheetTab(sheet) {
           <h3>Atributos</h3>
           <div class="skill-summary" data-attribute-summary>
             <span class="badge hot" data-calc="attribute-budget">0/${attributeBudgetFor(sheet)}</span>
-            <span class="tiny">Base padrão 0. Modificador = piso((valor - 10) / 2)</span>
+            <span class="badge" data-calc="attribute-points">Concedidos por nível 0 · Disponíveis 0</span>
+            <span class="tiny">+2 pontos a cada 5 níveis (acumulativos). Base padrão 0. Modificador = piso((valor - 10) / 2)</span>
           </div>
         </div>
         <div class="attr-grid">
@@ -2197,6 +3231,11 @@ function createDefaultSheet(overrides = {}) {
     inventory: [],
     abilities: createDefaultAbilities(overrides.className || "Mago"),
     modifiers: [],
+    notes: [],
+    attributePoints: { conceded: 0 },
+    ownerId: "",
+    isPrivate: false,
+    imagePath: "",
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     ...overrides,
@@ -2256,10 +3295,51 @@ function normalizeSheet(raw) {
   sheet.inventory = Array.isArray(sheet.inventory) ? sheet.inventory.map(normalizeInventoryItem) : [];
   sheet.abilities = Array.isArray(sheet.abilities) ? sheet.abilities.map(normalizeAbility).filter(shouldKeepAbility) : [];
   sheet.modifiers = Array.isArray(sheet.modifiers) ? sheet.modifiers.map(normalizeModifier) : [];
+  const rawNotes = Array.isArray(sheet.notes)
+    ? sheet.notes
+    : sheet.notes && typeof sheet.notes === "object"
+      ? Object.values(sheet.notes)
+      : [];
+  sheet.notes = rawNotes.map(normalizeNote);
+  sheet.ownerId = sheet.ownerId || "";
+  sheet.isPrivate = Boolean(sheet.isPrivate);
+  sheet.imagePath = sheet.imagePath || "";
+  normalizeAttributePoints(sheet);
   sheet.createdAt = sheet.createdAt || new Date().toISOString();
   sheet.updatedAt = sheet.updatedAt || new Date().toISOString();
   clampSubclasses(sheet);
   return sheet;
+}
+
+function normalizeNote(note) {
+  // Compatível com o formato atual {id, titulo, texto} e com variações
+  // antigas/importadas. Campos extras são preservados, mas os canônicos
+  // sempre existem para o editor e para o autosave.
+  const source = typeof note === "string"
+    ? { texto: note }
+    : note && typeof note === "object"
+      ? note
+      : {};
+  return {
+    ...source,
+    id: source.id || uid(),
+    // Não trunca dados antigos na leitura; os limites são aplicados quando o
+    // usuário edita, para não perder conteúdo importado silenciosamente.
+    titulo: String(source.titulo ?? source.title ?? ""),
+    texto: String(source.texto ?? source.text ?? source.conteudo ?? source.body ?? ""),
+  };
+}
+
+function notesTotalLength(sheet) {
+  return (sheet?.notes || []).reduce((total, note) => total + String(note?.titulo || "").length + String(note?.texto || "").length, 0);
+}
+
+function canGrowNotes(sheet, extra = 0) {
+  return notesTotalLength(sheet) + extra <= NOTE_TOTAL_LIMIT;
+}
+
+function noteById(sheet, id) {
+  return (sheet?.notes || []).find((note) => note.id === id);
 }
 
 function normalizeInventoryItem(item) {
@@ -2344,47 +3424,58 @@ function normalizeModifier(modifier) {
   };
 }
 
-function loadLocalState() {
+function parseStoredJson(key, label) {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-    const sheets = Array.isArray(raw.sheets) ? raw.sheets.map(normalizeSheet) : [];
-    return {
-      sheets,
-      activeId: raw.activeId || sheets[0]?.id || null,
-      view: raw.view || "home",
-      activeTab: raw.activeTab === "radar" ? "estatisticas" : raw.activeTab || "ficha",
-      libraryTab: raw.libraryTab === "powers" ? "items" : raw.libraryTab || "items",
-      librarySearch: raw.librarySearch || "",
-      libraryCategory: raw.libraryCategory || "",
-      onlyCompatible: raw.onlyCompatible !== false,
-      wikiPath: raw.wikiPath || WIKI_ROOT_PATH,
-      wikiHistory: Array.isArray(raw.wikiHistory) ? raw.wikiHistory : [],
-      wikiSearch: raw.wikiSearch || "",
-      statObjectWeight: raw.statObjectWeight || "",
-      deletedSheets: Array.isArray(raw.deletedSheets) ? raw.deletedSheets : [],
-      campaigns: Array.isArray(raw.campaigns) ? raw.campaigns : [],
-      activeCampaignId: raw.activeCampaignId || null,
-      simulation: normalizeSimulationConfig(raw.simulation),
-      simulationResult: null,
-    };
+    const value = JSON.parse(localStorage.getItem(key) || "{}");
+    return value && typeof value === "object" ? value : {};
   } catch (error) {
-    console.error(error);
-    return {
-      sheets: [],
-      activeId: null,
-      view: "home",
-      activeTab: "ficha",
-      libraryTab: "items",
-      librarySearch: "",
-      libraryCategory: "",
-      onlyCompatible: true,
-      wikiPath: WIKI_ROOT_PATH,
-      wikiHistory: [],
-      wikiSearch: "",
-      campaigns: [],
-      activeCampaignId: null,
-    };
+    // Uma chave corrompida não pode apagar a outra. O conteúdo inválido fica
+    // intacto no navegador para inspeção; apenas não é usado nesta sessão.
+    console.error(`Não foi possível ler ${label} do armazenamento local.`, error);
+    return {};
   }
+}
+
+function loadLocalState() {
+  const raw = parseStoredJson(STORAGE_KEY, "as fichas");
+  const hiddenRaw = parseStoredJson(HIDDEN_STORAGE_KEY, "as fichas ocultas");
+  const sheets = Array.isArray(raw.sheets) ? raw.sheets.map(normalizeSheet) : [];
+  const hiddenAt = new Date().toISOString();
+  const hiddenSheets = Array.isArray(hiddenRaw.hiddenSheets)
+    ? hiddenRaw.hiddenSheets.map((sheet) => {
+        const normalized = normalizeSheet({ ...sheet, hiddenAt: sheet?.hiddenAt || hiddenAt });
+        // Rascunho local é a única cópia: preserva o conteúdo. Ficha remota
+        // tem o servidor como autoridade, então o navegador fica só com os
+        // metadados mínimos, sem reter dados privados alheios em texto puro.
+        return normalized.localOnly ? normalized : normalizeSheet(hiddenRecordForStorage(normalized));
+      }).filter((sheet) => {
+        // Metadados remotos têm retenção limitada; rascunhos locais não são
+        // removidos automaticamente porque são a única cópia existente.
+        if (sheet.localOnly || !sheet.hiddenAt) return true;
+        return Date.now() - timestampValue(sheet.hiddenAt) < HIDDEN_RECORD_TTL_MS;
+      })
+    : [];
+  return {
+    sheets,
+    hiddenSheets,
+    activeId: raw.activeId || sheets[0]?.id || null,
+    view: raw.view || "home",
+    activeTab: raw.activeTab === "radar" ? "estatisticas" : raw.activeTab || "ficha",
+    libraryTab: raw.libraryTab === "powers" ? "items" : raw.libraryTab || "items",
+    librarySearch: raw.librarySearch || "",
+    libraryCategory: raw.libraryCategory || "",
+    onlyCompatible: raw.onlyCompatible !== false,
+    wikiPath: raw.wikiPath || WIKI_ROOT_PATH,
+    wikiHistory: Array.isArray(raw.wikiHistory) ? raw.wikiHistory : [],
+    wikiSearch: raw.wikiSearch || "",
+    statObjectWeight: raw.statObjectWeight || "",
+    deletedSheets: Array.isArray(raw.deletedSheets) ? raw.deletedSheets : [],
+    campaigns: Array.isArray(raw.campaigns) ? raw.campaigns : [],
+    activeCampaignId: raw.activeCampaignId || null,
+    simulation: normalizeSimulationConfig(raw.simulation),
+    simulationResult: null,
+    authTab: ["login", "register", "recover"].includes(raw.authTab) ? raw.authTab : "login",
+  };
 }
 
 function normalizeSimulationConfig(raw) {
@@ -2394,15 +3485,29 @@ function normalizeSimulationConfig(raw) {
   return { count: clamp(parseNumber(raw.count, 100), 1, 10000), side1: normalizeSide(raw.side1), side2: normalizeSide(raw.side2) };
 }
 
-function openWikiPage(path, addHistory) {
+function openWikiPage(path, addHistory, heading = "") {
   const nextPath = path || WIKI_ROOT_PATH;
   if (addHistory && state.wikiPath && state.wikiPath !== nextPath) {
     state.wikiHistory = [...(state.wikiHistory || []), state.wikiPath].slice(-20);
   }
   state.view = "wiki";
   state.wikiPath = nextPath;
+  wikiPendingHash = heading || "";
   persistLocalOnly();
   renderApp();
+  if (wiki.path === nextPath && wiki.status === "ready") scrollToWikiHeading();
+}
+
+function scrollToWikiHeading() {
+  if (!wikiPendingHash) return;
+  const headingId = wikiPendingHash;
+  wikiPendingHash = "";
+  window.requestAnimationFrame(() => {
+    const target = document.getElementById(headingId);
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
+  });
 }
 
 function ensureWikiPage(path) {
@@ -2438,7 +3543,10 @@ async function loadWikiPage(path) {
     wiki.error = `Falha ao carregar ${wikiTitleFromPath(path)}.`;
   }
 
-  if (state.view === "wiki" && state.wikiPath === path) renderApp();
+  if (state.view === "wiki" && state.wikiPath === path) {
+    renderApp();
+    scrollToWikiHeading();
+  }
 }
 
 function parseWikiHtml(text, path) {
@@ -2643,14 +3751,16 @@ async function loadState() {
       campaigns = mergeCampaignLists(local.campaigns || [], remoteCampaigns);
       await uploadLocalCampaigns(local.campaigns || [], remoteCampaigns);
     } catch (error) { console.warn("Campanhas do banco indisponíveis; usando cache local.", error); }
-    const sheets = mergeSheetLists(local.sheets, serverSheets, deletedIds);
-    const uploadResult = await uploadLocalSheetsNewerThanServer(local.sheets, serverSheets);
+    const split = splitSheetsForSession([...local.sheets, ...(local.hiddenSheets || [])]);
+    const sheets = mergeSheetLists(split.visible, serverSheets, deletedIds);
+    const uploadResult = await uploadLocalSheetsNewerThanServer(split.visible, serverSheets);
     serverOnline = true;
     lastSyncError = uploadResult.failed.length ? `${uploadResult.failed.length} ficha(s) pendente(s) de envio` : "";
     return {
       ...local,
       deletedSheets: state.deletedSheets,
       sheets,
+      hiddenSheets: split.hidden,
       campaigns,
       activeId: sheets.some((sheet) => sheet.id === local.activeId) ? local.activeId : sheets[0]?.id || null,
     };
@@ -2658,7 +3768,8 @@ async function loadState() {
     console.warn("Servidor de fichas indisponível, usando armazenamento local.", error);
     serverOnline = false;
     lastSyncError = "";
-    return local;
+    const split = splitSheetsForSession([...local.sheets, ...(local.hiddenSheets || [])]);
+    return { ...local, sheets: split.visible, hiddenSheets: split.hidden };
   }
 }
 
@@ -2688,19 +3799,33 @@ async function uploadLocalCampaigns(localCampaigns, remoteCampaigns) {
 }
 
 async function apiRequest(path, options = {}) {
-  const response = await fetch(`${API_BASE}${path}`, options);
+  const { skipAuthHandling = false, ...fetchOptions } = options;
+  const response = await fetch(`${API_BASE}${path}`, { credentials: "same-origin", ...fetchOptions });
   if (!response.ok) {
-    throw new ApiRequestError(response);
+    const error = await ApiRequestError.from(response);
+    if (error.status === 401 && !skipAuthHandling && !authSessionHandling) handleSessionExpired();
+    throw error;
   }
   return response;
 }
 
 class ApiRequestError extends Error {
-  constructor(response) {
-    super(`API request failed: ${response.status} ${response.statusText}`);
+  constructor(response, message = "") {
+    super(message || `API request failed: ${response.status} ${response.statusText}`);
     this.name = "ApiRequestError";
     this.status = response.status;
     this.statusText = response.statusText;
+  }
+
+  static async from(response) {
+    let message = "";
+    try {
+      const payload = await response.clone().json();
+      message = String(payload?.error || "");
+    } catch (_) {
+      // Respostas sem corpo JSON ainda devem virar erros legíveis.
+    }
+    return new ApiRequestError(response, message);
   }
 }
 
@@ -2777,20 +3902,22 @@ function timestampValue(value) {
 async function refreshSheetsFromServer() {
   try {
     setSaveStatus("Atualizando...");
-    const localSheets = state.sheets;
+    const split = splitSheetsForSession([...(state.sheets || []), ...(state.hiddenSheets || [])]);
     const [serverSheets, deletedIds] = await Promise.all([loadServerSheets(), loadDeletedSheets()]);
     let serverCampaigns = state.campaigns || [];
     try { serverCampaigns = await loadServerCampaigns(); } catch (error) { console.warn("Campanhas indisponíveis durante atualização.", error); }
-    const sheets = mergeSheetLists(localSheets, serverSheets, deletedIds);
+    const sheets = mergeSheetLists(split.visible, serverSheets, deletedIds);
     serverOnline = true;
     state.sheets = sheets;
+    state.hiddenSheets = split.hidden;
     state.campaigns = mergeCampaignLists(state.campaigns || [], serverCampaigns);
     if (!state.sheets.some((sheet) => sheet.id === state.activeId)) {
       state.activeId = state.sheets[0]?.id || null;
       if (!state.activeId) state.view = "home";
     }
-    const uploadResult = await uploadLocalSheetsNewerThanServer(localSheets, serverSheets);
+    const uploadResult = await uploadLocalSheetsNewerThanServer(split.visible, serverSheets);
     lastSyncError = uploadResult.failed.length ? `${uploadResult.failed.length} ficha(s) pendente(s) de envio` : "";
+    reconcileSheetsWithSession();
     persistLocalOnly();
     renderApp();
     setSaveStatus(uploadResult.failed.length ? "Banco online; envio pendente" : "Banco atualizado");
@@ -2808,14 +3935,17 @@ async function refreshSharedStateSilently() {
     const [serverSheets, deletedIds] = await Promise.all([loadServerSheets(), loadDeletedSheets(state.deletedSheets)]);
     let serverCampaigns = state.campaigns || [];
     try { serverCampaigns = await loadServerCampaigns(); } catch (error) { console.warn("Campanhas indisponíveis durante sincronização.", error); }
-    const nextSheets = mergeSheetLists(state.sheets, serverSheets, deletedIds);
+    const split = splitSheetsForSession([...(state.sheets || []), ...(state.hiddenSheets || [])]);
+    const nextSheets = mergeSheetLists(split.visible, serverSheets, deletedIds);
     const nextCampaigns = mergeCampaignLists(state.campaigns || [], serverCampaigns);
-    const sheetsChanged = JSON.stringify(nextSheets) !== JSON.stringify(state.sheets);
+    const sheetsChanged = JSON.stringify(nextSheets) !== JSON.stringify(state.sheets) || JSON.stringify(split.hidden) !== JSON.stringify(state.hiddenSheets || []);
     const campaignsChanged = JSON.stringify(nextCampaigns) !== JSON.stringify(state.campaigns || []);
     if (!sheetsChanged && !campaignsChanged) return;
     state.sheets = nextSheets;
+    state.hiddenSheets = split.hidden;
     state.campaigns = nextCampaigns;
     state.activeId = state.sheets.some((sheet) => sheet.id === state.activeId) ? state.activeId : state.sheets[0]?.id || null;
+    reconcileSheetsWithSession();
     persistLocalOnly();
     serverOnline = true;
     if (state.view === "home" || state.view === "simulation") renderApp();
@@ -2825,6 +3955,27 @@ async function refreshSharedStateSilently() {
   }
 }
 
+function buildServerSheetPayload(sheet) {
+  const payload = { ...sheet, id: sheet.id };
+  // O servidor deriva owner_id da sessão e da linha existente. Nenhum campo
+  // enviado pelo DOM pode alterar a propriedade ou a imagem da ficha.
+  delete payload.ownerId;
+  delete payload.owner_id;
+  delete payload.is_private;
+  delete payload.imagePath;
+  return payload;
+}
+
+function applyAuthoritativeSheetFields(localSheet, responseSheet) {
+  if (!responseSheet || typeof responseSheet !== "object") return;
+  if (responseSheet.ownerId !== undefined) localSheet.ownerId = responseSheet.ownerId || "";
+  if (responseSheet.isPrivate !== undefined) localSheet.isPrivate = Boolean(responseSheet.isPrivate);
+  // imagePath não é sincronizado por aqui: salvar texto pode terminar depois
+  // de um upload e sobrescrever o caminho novo com um valor antigo. A imagem
+  // é atualizada apenas pelas respostas dos endpoints /images e pela carga.
+  if (responseSheet.updatedAt) localSheet.updatedAt = responseSheet.updatedAt;
+}
+
 async function saveSheetOnServer(sheet) {
   if (!sheet?.id || sheet.localOnly) return;
   try {
@@ -2832,14 +3983,16 @@ async function saveSheetOnServer(sheet) {
     const options = {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(sheet),
+      body: JSON.stringify(buildServerSheetPayload(sheet)),
     };
+    let response;
     try {
-      await apiRequest(path, options);
+      response = await apiRequest(path, options);
     } catch (error) {
       if (![404, 405].includes(error.status)) throw error;
-      await apiRequest(path, { ...options, method: "POST" });
+      response = await apiRequest(path, { ...options, method: "POST" });
     }
+    applyAuthoritativeSheetFields(sheet, await response.json().catch(() => null));
     serverOnline = true;
     lastSyncError = "";
   } catch (error) {
@@ -2848,8 +4001,9 @@ async function saveSheetOnServer(sheet) {
       markSheetDeletedLocally(sheet.id);
       return;
     }
+    if (error.status === 403) lastSyncError = "Sem permissão para salvar esta ficha.";
+    else lastSyncError = "Envio pendente";
     serverOnline = Boolean(error.status && error.status < 500 && error.status !== 503);
-    lastSyncError = "Envio pendente";
     throw error;
   }
 }
@@ -2857,6 +4011,7 @@ async function saveSheetOnServer(sheet) {
 function markSheetDeletedLocally(id) {
   if (!state.deletedSheets.includes(id)) state.deletedSheets.push(id);
   state.sheets = state.sheets.filter((entry) => entry.id !== id);
+  state.hiddenSheets = (state.hiddenSheets || []).filter((entry) => entry.id !== id);
   if (state.activeId === id) {
     state.activeId = state.sheets[0]?.id || null;
     if (!state.activeId) state.view = "home";
@@ -2885,26 +4040,68 @@ async function deleteSheetOnServer(id) {
     await apiRequest(`/sheets/${encodeURIComponent(id)}`, { method: "DELETE" });
     serverOnline = true;
   } catch (error) {
+    if (error.status === 403) lastSyncError = "Sem permissão para excluir esta ficha.";
     serverOnline = false;
     throw error;
   }
 }
 
-function persistSoon() {
+function persistSoon(sheet = getActiveSheet()) {
+  if (sheet?.id) pendingSaveIds.add(sheet.id);
   clearTimeout(saveTimer);
   setSaveStatus("Salvando...");
-  saveTimer = window.setTimeout(persistNow, SAVE_DELAY);
+  setNoteSaveStatus("Alterações pendentes");
+  saveTimer = window.setTimeout(() => flushPendingSaves(), SAVE_DELAY);
+}
+
+function findSheetForSave(id) {
+  return state.sheets.find((sheet) => sheet.id === id) || null;
+}
+
+function flushPendingSaves() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+  const ids = [...pendingSaveIds];
+  pendingSaveIds = new Set();
+  persistLocalOnly();
+
+  const sheets = ids.map(findSheetForSave).filter((sheet) => sheet && !sheet.localOnly);
+  if (!serverOnline || !sheets.length) {
+    if (sheets.length) {
+      for (const sheet of sheets) pendingSaveIds.add(sheet.id);
+      setSaveStatus("Alterações pendentes (offline)");
+      setNoteSaveStatus("Alterações pendentes");
+    } else {
+      setSaveStatus(lastSyncError ? "Alterações pendentes" : "Auto salvo");
+      setNoteSaveStatus(lastSyncError ? "Alterações pendentes" : "Salvo");
+    }
+    return Promise.resolve([]);
+  }
+
+  setSaveStatus(sheets.length > 1 ? `Salvando ${sheets.length} fichas...` : "Salvando...");
+  return Promise.allSettled(sheets.map((sheet) => saveSheetOnServer(sheet))).then((results) => {
+    const failedSheets = sheets.filter((_, index) => results[index].status === "rejected");
+    if (failedSheets.length) {
+      // Mantém a ficha na fila para uma nova tentativa no próximo autosave,
+      // sem descartar silenciosamente uma alteração que não chegou ao banco.
+      for (const sheet of failedSheets) pendingSaveIds.add(sheet.id);
+      setSaveStatus("Alterações pendentes");
+      setNoteSaveStatus("Alterações pendentes");
+    } else {
+      setSaveStatus("Auto salvo");
+      setNoteSaveStatus("Salvo");
+    }
+    return results;
+  });
 }
 
 function persistNow() {
-  persistLocalOnly();
-  setSaveStatus("Auto salvo");
-  const sheet = getActiveSheet();
-  if (serverOnline && sheet && !sheet.localOnly) {
-    saveSheetOnServer(sheet).catch(() => {
-      serverOnline = false;
-    });
-  }
+  // Grava imediatamente o que estava no debounce antes de trocar de ficha,
+  // de aba ou de conta. Isso evita que o timer salve a ficha errada. Se não
+  // houver nada pendente, apenas atualiza o cache local.
+  return flushPendingSaves();
 }
 
 function setSaveStatus(text) {
@@ -2912,8 +4109,58 @@ function setSaveStatus(text) {
   if (status) status.textContent = text;
 }
 
+function setNoteSaveStatus(text) {
+  const nodes = document.querySelectorAll ? document.querySelectorAll("[data-note-save-status]") : [];
+  for (const node of nodes) node.textContent = text;
+}
+
+function hiddenRecordForStorage(sheet) {
+  const hiddenAt = sheet.hiddenAt || new Date().toISOString();
+  if (sheet.localOnly) {
+    // Rascunho local privado: o conteúdo não existe no servidor, então é a
+    // única cópia. Ele permanece íntegro e volta a aparecer quando a conta
+    // responsável estiver ativa; não é marcado como metadado redigido.
+    return normalizeSheet({ ...sheet, hiddenAt });
+  }
+  // Ficha remota: o servidor é a autoridade. Guardamos apenas o mínimo para
+  // impedir reenvio/duplicação; nome, notas, inventário e demais dados
+  // privados não ficam em texto puro no navegador.
+  return {
+    id: sheet.id,
+    ownerId: sheet.ownerId || "",
+    isPrivate: true,
+    localOnly: false,
+    hiddenOnly: true,
+    hiddenAt,
+    updatedAt: sheet.updatedAt || "",
+  };
+}
+
 function persistLocalOnly() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  // O armazenamento principal guarda apenas fichas visíveis para a sessão
+  // atual. Fichas privadas de outras contas ficam em uma chave separada, sem
+  // duplicação, e nunca são usadas para upload ou renderização.
+  const split = splitSheetsForSession([...state.sheets, ...state.hiddenSheets]);
+  const safeState = {
+    ...state,
+    sheets: split.visible,
+    hiddenSheets: [],
+    authUser: null,
+    authAvailable: false,
+    authStatus: "idle",
+    authError: "",
+    authNotice: "",
+    authRecoveryCode: "",
+    authSubmitting: false,
+  };
+  const hiddenSheets = split.hidden.map(hiddenRecordForStorage);
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(safeState));
+    localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify({ hiddenSheets }));
+  } catch (error) {
+    console.warn("Não foi possível gravar o estado no armazenamento local.", error);
+    setSaveStatus("Armazenamento local cheio");
+  }
 }
 
 function databaseStatusText() {
@@ -2922,8 +4169,9 @@ function databaseStatusText() {
 }
 
 function touchSheet(sheet) {
+  if (!sheet) return;
   sheet.updatedAt = new Date().toISOString();
-  persistSoon();
+  persistSoon(sheet);
 }
 
 function touchAndRender(sheet) {
@@ -2937,7 +4185,22 @@ function createSheetFromForm() {
   const className = document.querySelector('[data-home-field="className"]')?.value || "Mago";
   const description = document.querySelector('[data-home-field="description"]')?.value.trim() || "";
   const localOnly = document.querySelector('[data-home-field="localOnly"]')?.checked || false;
-  const sheet = createDefaultSheet({ name, className, description, localOnly });
+  const wantsPrivate = document.querySelector('[data-home-field="isPrivate"]')?.checked || false;
+  if (wantsPrivate && !localOnly && !state.authUser) {
+    setSaveStatus("Entre na sua conta para criar uma ficha privada.");
+    state.view = "auth";
+    state.authTab = "login";
+    renderApp();
+    return;
+  }
+  const sheet = createDefaultSheet({
+    name,
+    className,
+    description,
+    localOnly,
+    isPrivate: wantsPrivate,
+    ownerId: state.authUser?.id || "",
+  });
   state.sheets.unshift(sheet);
   state.activeId = sheet.id;
   state.view = "editor";
@@ -2978,17 +4241,34 @@ async function deleteCampaign(id) {
   }
 }
 
-function deleteSheet(id) {
+async function deleteSheet(id) {
   const sheet = state.sheets.find((entry) => entry.id === id);
-  if (!sheet) return;
+  if (!sheet || !isSheetVisibleToSession(sheet)) {
+    hideUnavailableSheet(id, "Ficha indisponível para esta conta.");
+    return;
+  }
   if (!window.confirm(`Excluir "${sheet.name || "Ficha sem nome"}"?`)) return;
+  if (imageDraft?.sheetId === id) resetPortraitState();
+
+  if (!sheet.localOnly && serverOnline) {
+    try {
+      await deleteSheetOnServer(id);
+    } catch (error) {
+      lastSyncError = error.status === 403 ? "Sem permissão para excluir esta ficha." : "Exclusão pendente";
+      setSaveStatus(error.status === 403 ? "Sem permissão para excluir esta ficha." : "Não foi possível excluir no banco; ficha preservada.");
+      renderApp();
+      return;
+    }
+  }
+
   state.sheets = state.sheets.filter((entry) => entry.id !== id);
+  state.hiddenSheets = (state.hiddenSheets || []).filter((entry) => entry.id !== id);
   if (state.activeId === id) state.activeId = state.sheets[0]?.id || null;
   state.view = state.activeId ? state.view : "home";
   if (!sheet.localOnly && !state.deletedSheets.includes(id)) state.deletedSheets.push(id);
-  persistNow();
-  deleteSheetOnServer(id).catch(() => { serverOnline = false; });
+  persistLocalOnly();
   renderApp();
+  setSaveStatus("Ficha excluída");
 }
 
 function duplicateSheet(id) {
@@ -2997,6 +4277,11 @@ function duplicateSheet(id) {
   const copy = normalizeSheet(JSON.parse(JSON.stringify(source)));
   copy.id = uid();
   copy.name = `${copy.name || "Ficha"} (cópia)`;
+  // Cada ficha tem seu próprio caminho de imagem; compartilhar o mesmo
+  // arquivo faria excluir/remover o retrato de uma quebrar a outra.
+  copy.imagePath = "";
+  copy.ownerId = state.authUser?.id || (copy.localOnly ? copy.ownerId || "" : "");
+  if (copy.isPrivate && !copy.ownerId) copy.localOnly = true;
   copy.createdAt = new Date().toISOString();
   copy.updatedAt = new Date().toISOString();
   state.sheets.unshift(copy);
@@ -3116,9 +4401,38 @@ function enforceAttributeBudget(sheet, currentAttr, input) {
   input.value = sheet.attributes[currentAttr].base;
 }
 
+// Pontos concedidos por nível são cumulativos e permanentes: descer de nível
+// nunca revoga um bloco já recebido. O valor é persistido na ficha para que a
+// concessão não seja duplicada a cada renderização ou sincronização.
+function attributeConcededForLevel(level) {
+  return ATTRIBUTE_POINTS_PER_STEP * Math.floor(clamp(parseNumber(level, 1), 1, MAX_LEVEL) / ATTRIBUTE_POINTS_EVERY_LEVELS);
+}
+
+function normalizeAttributePoints(sheet) {
+  const current = Math.max(0, Math.floor(parseNumber(sheet?.attributePoints?.conceded, 0)));
+  sheet.attributePoints = { conceded: Math.max(current, attributeConcededForLevel(sheet.level)) };
+}
+
+function grantLevelAttributePoints(sheet) {
+  if (!sheet?.attributePoints) normalizeAttributePoints(sheet);
+  const previous = Math.max(0, Math.floor(parseNumber(sheet.attributePoints.conceded, 0)));
+  const granted = attributeConcededForLevel(sheet.level);
+  if (granted > previous) {
+    sheet.attributePoints.conceded = granted;
+    return granted - previous;
+  }
+  return 0;
+}
+
 function attributeBudgetFor(sheet) {
   const level = clamp(parseNumber(sheet?.level, 1), 1, MAX_LEVEL);
-  return INITIAL_ATTRIBUTE_POINTS + (sheet?.className === "Restrição Celestial" ? level : 0);
+  const restricaoBonus = sheet?.className === "Restrição Celestial" ? level : 0;
+  const conceded = Math.max(0, Math.floor(parseNumber(sheet?.attributePoints?.conceded, 0)));
+  return INITIAL_ATTRIBUTE_POINTS + restricaoBonus + conceded;
+}
+
+function attributePointsAvailable(sheet) {
+  return Math.max(0, attributeBudgetFor(sheet) - getAttributeBaseSpent(sheet));
 }
 
 function applyPostureSkillBonus(skills, posture) {
@@ -3573,6 +4887,10 @@ function refreshCalculations() {
   setCalc("trained-summary", trainedText);
   setCalc("subclass-summary", `Subclasses ${formatNumber(calc.subclassTotal)}/${formatNumber(calc.subclassMax)}`);
   setCalc("attribute-budget", `Atributos ${formatNumber(calc.attributeBaseSpent)}/${attributeBudgetFor(sheet)}`);
+  setCalc(
+    "attribute-points",
+    `Concedidos por nível ${formatNumber(sheet.attributePoints?.conceded || 0)} · Disponíveis ${formatNumber(attributePointsAvailable(sheet))}`,
+  );
   setCalc("equipped-defense", `Defesa equipada ${signed(calc.equippedDefense)}`);
   setCalc("damage-bonus", `${signed(calc.combatStats.damagePct)}%`);
   setCalc("crit-bonus", `${signed(calc.combatStats.critPct)}%`);
