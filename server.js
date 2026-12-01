@@ -527,7 +527,11 @@ function serializeSheetRow(row) {
     updatedAt: sheet.updatedAt || row.updated_at || "",
     ownerId: row?.owner_id || sheet.ownerId || "",
     isPrivate: row?.is_private ?? sheet.isPrivate ?? false,
-    imagePath: row?.image_path || sheet.imagePath || "",
+    // image_path é authoritative quando a coluna existe. null significa
+    // "sem imagem" e não pode cair no imagePath antigo guardado em data.
+    imagePath: Object.prototype.hasOwnProperty.call(row || {}, "image_path")
+      ? row.image_path || ""
+      : sheet.imagePath || "",
   };
 }
 

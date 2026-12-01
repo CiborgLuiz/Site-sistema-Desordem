@@ -359,6 +359,13 @@ async function main() {
     assert.strictEqual((await b.request("DELETE", `/api/images/${publicA.id}`)).status, 403, "B removeu retrato de A");
     assert.strictEqual((await a.request("DELETE", `/api/images/${publicA.id}`)).status, 204, "A não removeu o próprio retrato");
     assert.strictEqual((await a.request("GET", `/api/images/${publicA.id}`)).status, 404, "retrato removido continuou acessível");
+    const sheetAfterImageRemoval = await a.request("GET", `/api/sheets/${publicA.id}`);
+    assert.strictEqual(sheetAfterImageRemoval.status, 200);
+    assert.strictEqual(
+      sheetAfterImageRemoval.payload.imagePath,
+      "",
+      "ficha continuou apontando para o retrato removido"
+    );
 
     const logoutA = await a.request("POST", "/api/auth/logout");
     assert.strictEqual(logoutA.status, 200);

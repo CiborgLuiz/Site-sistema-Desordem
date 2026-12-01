@@ -108,6 +108,18 @@ PORT=3000
 
 Os nomes antigos `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` e `SUPABASE_ANON_KEY` continuam aceitos.
 
+### Teste local sem as chaves do Supabase
+
+Para testar login, notas e retratos sem o projeto hospedado:
+
+```bash
+npm run dev:local
+```
+
+O site sobe em `http://localhost:3000` e usa um Supabase local de teste em `http://127.0.0.1:54321`. Os dados persistem em `tools/.local-data/` (ignorado pelo git) e sobrevivem a reinícios. Para zerar, apague essa pasta.
+
+Esse modo é somente para desenvolvimento: não tem Postgres, RLS nem Supabase Auth reais. O site publicado na Vercel continua dependendo das variáveis configuradas no painel da Vercel.
+
 ## Testes e auditoria
 
 ```bash

@@ -37,6 +37,9 @@ dist/
 # Sheets directory (local development only)
 /sheets/
 
+# Banco local de testes (tools/local-supabase.js)
+tools/.local-data/
+
 # Env
 .env
 

@@ -6,6 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
+    "local:db": "node tools/local-supabase.js",
+    "dev:local": "node tools/local-dev.js",
     "test": "node test-selfcheck.js && node tools/auth-isolation-test.js && node tools/frontend-auth-test.js"
   },
   "dependencies": {
