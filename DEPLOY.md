@@ -148,6 +148,27 @@ O Vercel começará o build automaticamente. Você verá:
    ```
 4. Se funcionar localmente, faça git push das correções
 
+### Login/cadastro retorna 404 na Vercel
+
+Sintoma: o site abre e `/api/health` responde normal, mas `/api/auth/me`,
+`/api/auth/login` e `/api/images/:id` devolvem `The page could not be found`
+e a tela mostra que falta a chave `service_role`.
+
+Causa: o catch-all `api/[...path].js` só recebe caminhos de **um nível**.
+Rotas de dois níveis precisam de arquivo próprio.
+
+Solução: garanta que exista um arquivo em `api/` para cada rota aninhada
+(`/auth/me` → `api/auth/me.js`, `/campaigns/:id` → `api/campaigns/[id].js`,
+`/images/:id` → `api/images/[id].js`) e rode `npm test`. O teste
+`tools/vercel-routes-test.js` falha se faltar algum arquivo.
+
+Depois do deploy, confirme:
+
+```bash
+curl https://SEU-SITE.vercel.app/api/auth/me
+# esperado: {"user":null,"authAvailable":true}
+```
+
 ## 📱 Usar o Sistema
 
 Após o deploy bem-sucedido:

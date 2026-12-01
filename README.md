@@ -127,14 +127,31 @@ node --check app.js
 node --check server.js
 node test-selfcheck.js
 node tools/playtest-1000.js
+npm test               # selfcheck + contas/isolamento + frontend + rotas e e2e da Vercel
 ```
+
+### Rotas na Vercel
+
+O catch-all `api/[...path].js` só recebe caminhos de **um nível** depois de
+`/api` (ex.: `/api/health`, `/api/campaigns`). Rotas de dois níveis como
+`/api/auth/me` e `/api/images/:id` precisam de arquivo próprio em `api/`,
+senão a Vercel responde `The page could not be found` antes do Express.
+
+Ao criar uma rota aninhada nova em `server.js`, crie o arquivo
+correspondente (ex.: `/auth/me` → `api/auth/me.js`,
+`/campaigns/:id` → `api/campaigns/[id].js`). O teste
+`tools/vercel-routes-test.js` falha se alguma rota ficar sem arquivo.
 
 ## Estrutura
 
 ```text
 app.js                 # interface, ficha, campanhas e simulação
 server.js              # API Express + Supabase
-api/[...path].js       # entrada serverless da Vercel
+api/[...path].js       # catch-all da Vercel (apenas 1 nível)
+api/auth/*.js          # rotas /api/auth/* (2 níveis)
+api/campaigns/[id].js  # rota /api/campaigns/:id
+api/images/[id].js     # rota /api/images/:id
+api/sheets/            # rotas /api/sheets e /api/sheets/:id
 styles.css             # interface
 setup-supabase.sql     # schema, RLS e triggers
 tools/playtest-1000.js # bateria determinística de duelos
